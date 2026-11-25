@@ -18,7 +18,7 @@ packages, so do step 1 first. Without it, Notepad installs but won't open.
 2. **Get the code:**
 
    ```
-   git clone <repository-url> ~/notepad
+   git clone https://github.com/Rahul-Talari/win11-notepad-linux.git ~/notepad
    ```
 
 3. **Install:**
@@ -73,7 +73,7 @@ python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw'
 ## Install
 
 ```
-git clone <repository-url> ~/notepad
+git clone https://github.com/Rahul-Talari/win11-notepad-linux.git ~/notepad
 cd ~/notepad
 ./install.sh
 ```
