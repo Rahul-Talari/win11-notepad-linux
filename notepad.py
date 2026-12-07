@@ -705,6 +705,13 @@ class MarkdownFormatter:
                 a, z = item[1], item[2]
                 if a <= pos + gone and z >= pos:
                     item[0] = None          # touches the edit: restyled below
+                    # Its tag may reach outside the edited lines (e.g. a hidden
+                    # blank line just above), so clean up its whole extent too.
+                    if d < 0:
+                        span = [min(a, pos), pos if z <= pos + gone else z - gone]
+                    else:
+                        span = [a, z + d]
+                    dirty.append(span)
                 elif a > pos:
                     item[1], item[2] = a + d, z + d
         shifted = {(t, a, z) for t, a, z in items if t is not None}
@@ -805,10 +812,16 @@ class MarkdownFormatter:
         for i in affected:
             want = self._run_want(self.runs[i], lines)
             have = self.run_hidden[i]
-            for a, z in have - want:
+            removed = have - want
+            for a, z in removed:
                 b.remove_tag(self.hidden, it(a), it(z))
                 if self.items is not None:
                     self.items.discard(("hidden", a, z))
+            # Ranges can overlap (the last line of the file includes the
+            # newline before it), so a removal may cut a range that stays.
+            cut = {(a, z) for a, z in want & have if any(a < rz and z > ra for ra, rz in removed)}
+            for a, z in cut:
+                b.apply_tag(self.hidden, it(a), it(z))
             for a, z in want - have:
                 b.apply_tag(self.hidden, it(a), it(z))
                 if self.items is not None:
@@ -836,9 +849,11 @@ class Document(Gtk.ScrolledWindow):
         self.zoom = 100
         self.page = None
         self._format_source = None
+        self._reveal_source = None
         self._too_big = False
 
         self.buffer = Gtk.TextBuffer()
+        self.buffer.set_max_undo_levels(0)     # unlimited undo, like Windows Notepad
         self.buffer.set_enable_undo(True)
         self.view = Gtk.TextView(buffer=self.buffer)
         self.view.add_css_class("notepad-doc")
@@ -880,6 +895,9 @@ class Document(Gtk.ScrolledWindow):
         keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", self.on_key)
         self.view.add_controller(keys)
+        self.view.connect("move-cursor", self.on_move_cursor)
+        self.get_vadjustment().connect("value-changed", self.on_vscroll)
+        self.get_hadjustment().connect("value-changed", self.on_vscroll)
 
         scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
         scroll.connect("scroll", self.on_scroll)
@@ -1123,9 +1141,21 @@ class Document(Gtk.ScrolledWindow):
         self.win.update_tab(self)
 
     def on_cursor(self, *_):
+        self.schedule_reveal()
+        self.win.update_status(self)
+
+    def schedule_reveal(self):
+        """Show/hide paragraph breaks around the cursor's line, once GTK has
+        finished moving the cursor. Changing hidden text in the middle of
+        GTK's own cursor movement confuses its line layout."""
+        if self.formatter.active and not self._reveal_source:
+            self._reveal_source = GLib.idle_add(self._reveal_idle, priority=GLib.PRIORITY_HIGH_IDLE)
+
+    def _reveal_idle(self):
+        self._reveal_source = None
         if self.formatter.active:
             self.formatter.update_hidden(self.cursor_lines())
-        self.win.update_status(self)
+        return False
 
     def on_mark_set(self, buf, it, mark):
         if mark == buf.get_selection_bound() or mark == buf.get_insert():
@@ -1133,8 +1163,7 @@ class Document(Gtk.ScrolledWindow):
                 if self.pending and it.get_offset() != self.pending[0]:
                     self.pending = None
                 self.skip_hidden_prefix(it)
-            if self.formatter.active:
-                self.formatter.update_hidden(self.cursor_lines())
+            self.schedule_reveal()
             self.win.update_status(self)
 
     def skip_hidden_prefix(self, it):
@@ -1355,6 +1384,42 @@ class Document(Gtk.ScrolledWindow):
         self.schedule_format(0)
         return True
 
+    def on_vscroll(self, *_):
+        fb = self.win.find_bar
+        if fb.get_reveal_child() and fb.doc is self:
+            fb.highlight_visible()
+
+    def on_move_cursor(self, view, step, count, extend):
+        """Ctrl+Home / Ctrl+End: go all the way to the top or bottom, margins
+        included (GTK stops at the first/last line and leaves the top 10 px
+        or bottom 40 px of padding out of view)."""
+        if step != Gtk.MovementStep.BUFFER_ENDS or count == 0:
+            return
+        view.stop_emission_by_name("move-cursor")
+        b = self.buffer
+        target = b.get_start_iter() if count < 0 else b.get_end_iter()
+        if extend:
+            b.move_mark(b.get_insert(), target)
+        else:
+            b.place_cursor(target)
+
+        def scroll():
+            vadj, hadj = self.get_vadjustment(), self.get_hadjustment()
+            if count < 0:
+                vadj.set_value(vadj.get_lower())
+                hadj.set_value(hadj.get_lower())
+            else:
+                vadj.set_value(vadj.get_upper() - vadj.get_page_size())
+                if view.get_wrap_mode() == Gtk.WrapMode.NONE:
+                    # long last line: show its end (only matters without wrap)
+                    view.scroll_mark_onscreen(b.get_insert())
+                    vadj.set_value(vadj.get_upper() - vadj.get_page_size())
+            return False
+
+        scroll()
+        # Hiding/revealing syntax can change the height; settle once more.
+        GLib.timeout_add(50, scroll)
+
     def on_scroll(self, ctrl, dx, dy):
         state = ctrl.get_current_event_state()
         if state & Gdk.ModifierType.CONTROL_MASK:
@@ -1390,6 +1455,8 @@ class FindBar(Gtk.Revealer):
         super().__init__()
         self.win = win
         self.offsets = []
+        self.spans = []
+        self.tagged = set()
         self._refresh_source = None
         self.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
         self.set_halign(Gtk.Align.END)
@@ -1460,12 +1527,6 @@ class FindBar(Gtk.Revealer):
     def doc(self):
         return self.win.current_doc()
 
-    def flags(self):
-        f = Gtk.TextSearchFlags.TEXT_ONLY
-        if not self.case_btn.get_active():
-            f |= Gtk.TextSearchFlags.CASE_INSENSITIVE
-        return f
-
     def on_expand(self, btn):
         self.row2.set_visible(btn.get_active())
         btn.set_icon_name("pan-down-symbolic" if btn.get_active() else "pan-end-symbolic")
@@ -1518,7 +1579,7 @@ class FindBar(Gtk.Revealer):
 
     def refresh(self):
         doc = self.doc
-        self.offsets = []
+        self.offsets, self.spans, self.tagged = [], [], set()
         if not doc:
             return
         for d in self.win.docs():
@@ -1527,21 +1588,43 @@ class FindBar(Gtk.Revealer):
         if not q or not self.get_reveal_child():
             self.count.set_text("")
             return
-        b = doc.buffer
-        tag = b.get_tag_table().lookup("search")
-        it = b.get_start_iter()
-        flags = self.flags()
-        while len(self.offsets) < 10000:
-            r = it.forward_search(q, flags, None)
-            if not r:
-                break
-            ms, me = r
-            b.apply_tag(tag, ms, me)
-            self.offsets.append(ms.get_offset())
-            if me.equal(ms):
-                break
-            it = me
+        self.spans = self.match_spans(doc.get_text(), q)
+        self.offsets = [a for a, _ in self.spans]
+        self.tagged = set()
+        self.highlight_visible()
         self.update_count()
+
+    def highlight_visible(self, *_):
+        """Highlight the matches on screen (and half a screen either side).
+        Tagging is slow, so matches far away are tagged when scrolled to."""
+        doc = self.doc
+        if not doc or not self.spans or not self.get_reveal_child():
+            return
+        view, b = doc.view, doc.buffer
+        rect = view.get_visible_rect()
+        margin = rect.height // 2
+        _, top = view.get_iter_at_location(0, max(0, rect.y - margin))
+        _, bottom = view.get_iter_at_location(rect.x + rect.width, rect.y + rect.height + margin)
+        lo, hi = top.get_offset() - 200, bottom.get_offset() + 200
+        # Before GTK has measured a very long line, the "visible" range can
+        # come back as the whole file; never tag more than a few screens.
+        hi = min(hi, lo + 20000)
+        tag = b.get_tag_table().lookup("search")
+        i = bisect.bisect_left(self.spans, (lo, -1))
+        budget = 300
+        while i < len(self.spans) and self.spans[i][0] <= hi and budget:
+            if i not in self.tagged:
+                a, z = self.spans[i]
+                b.apply_tag(tag, b.get_iter_at_offset(a), b.get_iter_at_offset(z))
+                self.tagged.add(i)
+                budget -= 1
+            i += 1
+
+    def match_spans(self, text, q):
+        """(start, end) offsets of every match. Python's search is much
+        faster than stepping GtkTextIter.forward_search over a document."""
+        flags = 0 if self.case_btn.get_active() else re.IGNORECASE
+        return [m.span() for m in re.finditer(re.escape(q), text, flags)]
 
     def update_count(self, current=None):
         if not self.entry.get_text():
@@ -1562,26 +1645,31 @@ class FindBar(Gtk.Revealer):
                 self.open()
             return False
         b = doc.buffer
-        flags = self.flags()
         sel = b.get_selection_bounds()
         cur = b.get_iter_at_mark(b.get_insert())
+        spans = self.match_spans(doc.get_text(), q)
+        r = None
         if forward:
-            start = sel[1] if sel else cur
-            r = start.forward_search(q, flags, None)
-            if not r and self.wrap_btn.get_active():
-                r = b.get_start_iter().forward_search(q, flags, None)
+            start = (sel[1] if sel else cur).get_offset()
+            i = bisect.bisect_left(spans, (start, -1))
+            if i < len(spans):
+                r = spans[i]
+            elif spans and self.wrap_btn.get_active():
+                r = spans[0]
         else:
-            start = sel[0] if sel else cur
-            r = start.backward_search(q, flags, None)
-            if not r and self.wrap_btn.get_active():
-                r = b.get_end_iter().backward_search(q, flags, None)
+            start = (sel[0] if sel else cur).get_offset()
+            i = bisect.bisect_left(spans, (start, -1)) - 1
+            if i >= 0:
+                r = spans[i]
+            elif spans and self.wrap_btn.get_active():
+                r = spans[-1]
         s, e = b.get_bounds()
         b.remove_tag_by_name("search-current", s, e)
         if not r:
             self.count.set_text("No results")
             self.win.toast(f'Cannot find "{q}"')
             return False
-        ms, me = r
+        ms, me = b.get_iter_at_offset(r[0]), b.get_iter_at_offset(r[1])
         b.select_range(ms, me)
         b.apply_tag_by_name("search-current", ms, me)
         doc.view.scroll_to_mark(b.get_insert(), 0.15, False, 0, 0)
@@ -1609,21 +1697,23 @@ class FindBar(Gtk.Revealer):
         if not doc or not q:
             return
         b = doc.buffer
-        flags = self.flags()
-        matches = []
-        it = b.get_start_iter()
-        while True:
-            r = it.forward_search(q, flags, None)
-            if not r or r[1].equal(r[0]):
-                break
-            matches.append((r[0].get_offset(), r[1].get_offset()))
-            it = r[1]
-        rep = self.replace_entry.get_text()
-        b.begin_user_action()
-        for a, z in reversed(matches):
-            b.delete(b.get_iter_at_offset(a), b.get_iter_at_offset(z))
-            b.insert(b.get_iter_at_offset(a), rep)
-        b.end_user_action()
+        text = doc.get_text()
+        matches = self.match_spans(text, q)
+        if matches:
+            rep = self.replace_entry.get_text()
+            parts, last = [], 0
+            for a, z in matches:
+                parts.append(text[last:a])
+                parts.append(rep)
+                last = z
+            parts.append(text[last:])
+            new = "".join(parts)
+            # Replace only the changed stretch, in one step (one Undo).
+            first, end = matches[0][0], matches[-1][1]
+            new_end = len(new) - (len(text) - end)
+            cur = b.get_iter_at_mark(b.get_insert()).get_offset()
+            doc.replace_range(first, end, new[first:new_end])
+            b.place_cursor(b.get_iter_at_offset(min(cur, b.get_char_count())))
         self.refresh()
         self.win.toast(f"Replaced {len(matches)} occurrence{'s' if len(matches) != 1 else ''}")
 
@@ -1922,6 +2012,9 @@ class NotepadWindow(Adw.ApplicationWindow):
             return True
 
         def done(ok):
+            # The tab may have been closed another way meanwhile (e.g. Quit).
+            if not any(view.get_nth_page(i) is page for i in range(view.get_n_pages())):
+                return
             view.close_page_finish(page, ok)
             if ok:
                 self.app.schedule_session_save()
@@ -2311,6 +2404,16 @@ class NotepadWindow(Adw.ApplicationWindow):
     def print_doc(self):
         d = self.current_doc()
         if not d:
+            return
+        try:
+            gi.require_foreign("cairo")
+        except ImportError:
+            self.error_dialog("Printing needs one more package",
+                              "Install it, then restart Notepad:\n\n"
+                              "Ubuntu/Debian: sudo apt install python3-gi-cairo\n"
+                              "Fedora: sudo dnf install python3-gobject\n"
+                              "Arch: sudo pacman -S python-gobject python-cairo\n"
+                              "openSUSE: sudo zypper install python3-gobject-cairo")
             return
         text = d.get_text()
         font = Pango.FontDescription.from_string(self.app.settings["font"])

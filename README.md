@@ -12,7 +12,7 @@ packages, so do step 1 first. Without it, Notepad installs but won't open.
    [Requirements](#requirements) for Fedora, Arch and openSUSE):
 
    ```
-   sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 git
+   sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 git
    ```
 
 2. **Get the code:**
@@ -59,10 +59,10 @@ have them, in which case the command just reports they are installed.
 
 | Distribution            | Command                                                         |
 |-------------------------|-----------------------------------------------------------------|
-| Ubuntu / Debian / Mint  | `sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 git`   |
+| Ubuntu / Debian / Mint  | `sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 git` |
 | Fedora                  | `sudo dnf install python3-gobject gtk4 libadwaita git`          |
-| Arch / Manjaro          | `sudo pacman -S python-gobject gtk4 libadwaita git`             |
-| openSUSE                | `sudo zypper install python3-gobject-Gdk typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1 git` |
+| Arch / Manjaro          | `sudo pacman -S python-gobject python-cairo gtk4 libadwaita git` |
+| openSUSE                | `sudo zypper install python3-gobject-Gdk python3-gobject-cairo typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1 git` |
 
 To check that everything is in place:
 
@@ -126,12 +126,15 @@ If Notepad is already open, files are added to the existing window as new tabs.
 ## Tests
 
 ```
-python3 tests/test_markdown.py   # text logic, no display needed
-python3 tests/test_gui.py        # real editing in the app on a hidden display
+python3 tests/test_markdown.py      # text logic, no display needed
+python3 tests/test_format_fuzz.py   # random edits vs. full re-format, no display needed
+python3 tests/test_gui.py           # real editing in the app on a hidden display
+python3 tests/test_stress.py        # every feature + 1,500 random edits (several minutes)
 ```
 
-`test_gui.py` needs `gtk4-broadwayd` (Ubuntu package `libgtk-4-bin`) and uses
-throwaway settings, so your own Notepad session is not touched.
+`test_gui.py` and `test_stress.py` need `gtk4-broadwayd` (Ubuntu package
+`libgtk-4-bin`) and use throwaway settings, so your own Notepad session is not
+touched. `test_stress.py SEED` runs a different random sequence.
 
 ## Where things are stored
 
